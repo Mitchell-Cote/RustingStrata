@@ -726,6 +726,11 @@ pub(crate) mod dev {
         room
     }
 
+    /// Where `Dev::gemm_pair_with` failed: the shared upload (nothing was launched), one of the two launches, or the one read of
+    /// both outputs (both were launched).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(in crate::deepseek) enum PairFault { Upload, First, Second, Read }
+
     #[cfg(not(test))]
     use crate::backend::open as open_card;
     /// The executing test backend while a test of `card_tests` runs.
@@ -2344,6 +2349,59 @@ pub(crate) mod dev {
             drop(owned);
             Some(y)
         }
+        /// Card holding a resident, scratch-fitting shared expert (`gate`, `up`, `down`) for `nt > 4` rows.
+        /// Short batches (`nt <= 4`) stay on `rows_with`'s `gemvn` path to preserve decode rounding.
+        pub(in crate::deepseek) fn shared_expert_card(&self, gate: &Mat, up: &Mat, down: &Mat, nt: usize) -> Option<usize> {
+            let (nl, nf, out_cols) = (gate.cols, gate.rows, down.rows);
+            if nt <= 4 || nl == 0 || nf == 0 || out_cols == 0 || up.cols != nl || up.rows != nf || down.cols != nf {
+                return None;
+            }
+            // Packed by column: `matvec_rows` never gives these to `rows`.
+            if [gate, up, down].iter().any(|m| m.ty == GgmlType::MXFP4Cols) { return None; }
+            let d = self.part_of(gate)?;
+            if self.part_of(up) != Some(d) || self.part_of(down) != Some(d)
+                || gate.gpu == Some(STAGED) || up.gpu == Some(STAGED) || down.gpu == Some(STAGED)
+            {
+                return None;
+            }
+            let p = self.parts.get(d)?;
+            let (x_cap, y_cap) = (p.x.len() / 4, p.y.len() / 4);
+            if nt.checked_mul(nl)? > x_cap || nt.checked_mul(nf)? > x_cap
+                || nt.checked_mul(nf)?.checked_mul(2)? > y_cap || nt.checked_mul(out_cols)? > y_cap
+            {
+                return None;
+            }
+            Some(d)
+        }
+        /// Two resident matrices on card `d` sharing one uploaded `x` (`nt > 4`), both outputs in one readback
+        /// (`[a_out | b_out]`). `b` reuses `a`'s quantized input (`SAME_X`) only where this type's GEMM reads one: for others
+        /// the flag can change the kernel (Vulkan's `gemm_h` takes act 0 alone). `Err`: the step that failed.
+        pub(in crate::deepseek) fn gemm_pair_with<R>(&self, d: usize, a: &Mat, b: &Mat, x: &[f32], nt: usize,
+            read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Result<R, PairFault> {
+            assert!(nt > 4 && a.cols == b.cols && x.len() == nt * a.cols && self.part_of(a) == Some(d) && self.part_of(b) == Some(d));
+            let (p, out_len) = (&self.parts[d], nt * (a.rows + b.rows));
+            let (wa, wb) = (self.tensor(a.gpu.unwrap()), self.tensor(b.gpu.unwrap()));
+            let second_act = if a.ty == b.ty && p.be.int8_gemm(a.ty) { crate::backend::SAME_X } else { 0 };
+            p.be.put(x, &p.x, 0).map_err(|_| PairFault::Upload)?;
+            p.be.gemm_dense(wa, nt, p.x.addr(), a.cols, p.y.addr(), a.rows, 0).map_err(|_| PairFault::First)?;
+            p.be.gemm_dense(wb, nt, p.x.addr(), b.cols, p.y.addr() + (4 * nt * a.rows) as u64, b.rows, second_act).map_err(|_| PairFault::Second)?;
+            trip();
+            read(&*p.be, &p.y, 0, out_len).ok_or(PairFault::Read)
+        }
+        /// One resident matrix on card `d` on already-packed `x` (`nt > 4`), reading back through `read`.
+        pub(in crate::deepseek) fn gemm_flat_with<R>(&self, d: usize, m: &Mat, x: &[f32], nt: usize,
+            read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
+            if nt <= 4 || x.len() != nt.checked_mul(m.cols)? { return None; }
+            if self.part_of(m) != Some(d) || m.gpu == Some(STAGED) { return None; }
+            let p = self.parts.get(d)?;
+            let out_len = nt.checked_mul(m.rows)?;
+            if x.len() > p.x.len() / 4 || out_len > p.y.len() / 4 { return None; }
+            let w = self.tensor(m.gpu?);
+            p.be.put(x, &p.x, 0).ok()?;
+            p.be.gemm_dense(w, nt, p.x.addr(), m.cols, p.y.addr(), m.rows, 0).ok()?;
+            trip();
+            read(&*p.be, &p.y, 0, out_len)
+        }
         /// Whether a chunk's experts, whose first gate is `m`, can be queued at all: only on a split whose GPUs can say what grows.
         pub(in crate::deepseek) fn queues(&self, m: &Mat) -> bool {
             self.poisoned_err.is_none()
@@ -3586,10 +3644,14 @@ pub fn situ_experts_split(gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], beta
 
 /// W x[t] for each row of `xs` (all rows of one matrix). Batches on the GPU when the weight is resident.
 pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
+    matvec_rows_on(dev::get(), m, xs)
+}
+
+pub(in crate::deepseek) fn matvec_rows_on(gpu: Option<&std::sync::Mutex<dev::Dev>>, m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     if m.ty == GgmlType::MXFP4Cols { return m.by_column(xs); }
     // A host matrix does not take the device lock: its rows run while another thread holds the device.
-    if let Some(y) = dev::get().filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
-    matvec_rows_refused(m, xs)
+    if let Some(y) = gpu.filter(|_| m.gpu.is_some()).and_then(|d| d.lock().unwrap().rows(m, xs)) { return y; }
+    matvec_rows_refused_on(gpu, m, xs)
 }
 
 /// `matvec_rows` of the jobs of a `dev::ready_run`, (matrix, its input in `sets`), with the same values and fewer waits.
@@ -3601,12 +3663,16 @@ pub(super) fn matvec_rows_queued(sets: &[&[&[f32]]], jobs: &[(Mat, usize)]) -> V
 
 /// `matvec_rows` where no GPU takes the rows together: a row at a time on the matrix's GPU, or on the CPU.
 fn matvec_rows_refused(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
+    matvec_rows_refused_on(dev::get(), m, xs)
+}
+
+pub(in crate::deepseek) fn matvec_rows_refused_on(gpu: Option<&std::sync::Mutex<dev::Dev>>, m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if m.ty == GgmlType::MXFP4 && m.gpu.is_none() && m.int_dot().is_some()
         && let Some(y) = crate::cpu_moe::mxfp4::rows(m.data, m.rows, m.cols, m.scale, xs) { return y; }
     let (n, mut y) = (xs.len(), vec![0f32; xs.len() * m.rows]);
     // On the CPU each weight row is read once for all the activations: the dots of `matvec`, in another order.
-    if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || dev::get().is_none()) && xs.iter().all(|x| x.len() == m.cols)) {
+    if let Some(dot) = m.int_dot().filter(|_| n > 1 && (m.gpu.is_none() || gpu.is_none()) && xs.iter().all(|x| x.len() == m.cols)) {
         let rb = m.ty.row_bytes(m.cols as u64);
         let xq: Vec<_> = xs.par_iter().map(|x| crate::cpu_moe::quantize_q8k(x)).collect();
         let mut by_row = vec![0f32; m.rows * n];

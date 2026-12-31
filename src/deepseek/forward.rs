@@ -1,7 +1,7 @@
 //! Hybrid CPU/GPU forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_queued, vec_f32};
+use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_on, matvec_rows_queued, vec_f32};
 use super::ops::*;
 use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
@@ -141,7 +141,7 @@ pub struct DsModel<'a> {
     cvec_kv_on: bool,
 }
 
-fn act(gate: f32, up: f32, limit: f32) -> f32 {
+pub(super) fn act(gate: f32, up: f32, limit: f32) -> f32 {
     if limit > 1e-6 { swiglu_clamp(gate, up, limit) } else { gate / (1.0 + (-gate).exp()) * up }
 }
 
@@ -779,7 +779,7 @@ impl<'a> DsModel<'a> {
 
     /// `ffn` for the rows of a prefill chunk, token-major. A routed expert is read once for every token that picked
     /// it; experts are split between the GPU and the CPU like the misses in `ffn` (as `gigachat4::forward::ffn_batch`).
-    fn ffn_batch(&self, il: usize, tokens: &[u32], xs: &[&[f32]], logits: &[f32], record: Option<&mut Vec<usize>>) -> Vec<f32> {
+    fn ffn_batch(&mut self, il: usize, tokens: &[u32], xs: &[&[f32]], logits: &[f32], record: Option<&mut Vec<usize>>) -> Vec<f32> {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let cfg = &self.cfg;
@@ -848,7 +848,27 @@ impl<'a> DsModel<'a> {
         PROF[0].fetch_add((t1 - t0).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         if gsum.as_ref().is_none_or(|g| !g.1) {
             let ts = std::time::Instant::now();
-            let d = swiglu_rows(&l.gsh, &l.ush, &l.dsh, &xs, lim_sh);
+            let (gsh, ush, dsh) = (self.layers[il].gsh, self.layers[il].ush, self.layers[il].dsh);
+            let host_on = reuse_buffers(std::env::var("STRATA_DS_PREFILL_HOST").ok().as_deref(), true);
+            let shared = match resolve_dev(&self.dev_slot).filter(|_| host_on) {
+                Some(gpu) => match self.host.swiglu_add_on(gpu, &gsh, &ush, &dsh, &xs, lim_sh, &mut out) {
+                    Ok(shared) => shared,
+                    Err(err) => {
+                        self.dma_error = Some(format!("{err:#}"));
+                        return vec![0f32; xs.len() * n];
+                    }
+                },
+                None => host::Shared::Elsewhere,
+            };
+            if host::enabled("STRATA_DS_PROF") {
+                let p0 = self.cache[il].raw.len().saturating_sub(xs.len());
+                eprintln!("DS_SHEXP_HOST {p0} {il} {} {}", xs.len(), (shared == host::Shared::Done) as u8);
+            }
+            let d = match shared {
+                host::Shared::Done => vec![],
+                host::Shared::Refused(d) => d,
+                host::Shared::Elsewhere => swiglu_rows_on(resolve_dev(&self.dev_slot), &gsh, &ush, &dsh, &xs, lim_sh),
+            };
             for (o, d) in out.iter_mut().zip(&d) { *o += d; }
             prof(4, ts);
         }
@@ -1064,6 +1084,7 @@ impl<'a> DsModel<'a> {
         prof(5, th);
         // The same expert visit record as the host path's: a grouped prefill replays it to restore the slots.
         let ff = self.ffn_batch(il, toks, &nrms.chunks_exact(self.cfg.n_embd).collect::<Vec<_>>(), &lg[0], order);
+        if self.dma_error.is_some() { return Ok(false); }
         let th = std::time::Instant::now();
         body.post(&f, Some(&ff)).expect(FAULT);
         for (p, f) in pre.iter_mut().zip(&f) { *p = f.pre; }
@@ -1089,6 +1110,7 @@ impl<'a> DsModel<'a> {
         let lg = lg.swap_remove(0);
         shape(p0, il, "router", lg.len() / self.cfg.n_expert, self.cfg.n_expert);
         let ff = if nt == 1 { self.ffn(il, toks[0], &nrms[0], &lg) } else { self.ffn_batch(il, toks, &nrms.iter().map(|c| c.as_slice()).collect::<Vec<_>>(), &lg, order) };
+        if self.dma_error.is_some() { return; }
         if nt == 1 { self.tr("ffn_out", il as i32, &ff); }
         let th = std::time::Instant::now();
         shape(p0, il, "hc_ffn_post", ff.len() / n, 4 * n);
@@ -1212,6 +1234,7 @@ impl<'a> DsModel<'a> {
             }
             if let Some(a) = ffn_only {
                 self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+                if self.dma_error.is_some() { break; }
                 continue;
             }
             let th = std::time::Instant::now();
@@ -1240,6 +1263,7 @@ impl<'a> DsModel<'a> {
             if nt == 1 { self.tr("hc_attn_post", il as i32, &xs[0]); }
             prof(5, th);
             self.ffn_half(il, p0, toks, xs, pre, &a, order.get_mut(start / chunk * self.cfg.n_layer + il));
+            if self.dma_error.is_some() { break; }
         }
         if let Some(body) = resident {
             let th = std::time::Instant::now();
@@ -1303,16 +1327,24 @@ fn rows(ms: &[Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 
 /// A (clamped) SwiGLU FFN on each row of `x`: [token][down rows].
 fn swiglu_rows(gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]], lim: f32) -> Vec<f32> {
-    let (gy, uy) = (matvec_rows(gate, x), matvec_rows(up, x));
-    matvec_rows(down, &activate(gy, &uy, gate.rows, lim).chunks_exact(gate.rows).collect::<Vec<_>>())
+    swiglu_rows_on(super::mat::dev::get(), gate, up, down, x, lim)
 }
 
-/// `act` on each element, a token's row of `rows` at a time over the cores. A few rows, as an expert run on its own often has,
-/// are done before the other cores wake up.
-fn activate(mut gate: Vec<f32>, up: &[f32], rows: usize, lim: f32) -> Vec<f32> {
+fn swiglu_rows_on(gpu: Option<&std::sync::Mutex<super::mat::dev::Dev>>, gate: &Mat, up: &Mat, down: &Mat, x: &[&[f32]], lim: f32) -> Vec<f32> {
+    let (gy, uy) = (matvec_rows_on(gpu, gate, x), matvec_rows_on(gpu, up, x));
+    matvec_rows_on(gpu, down, &activate(gy, &uy, gate.rows, lim).chunks_exact(gate.rows).collect::<Vec<_>>())
+}
+
+/// `act` on each element in place, a token's row of `rows` at a time over the cores. A few rows, as an expert run on
+/// its own often has, are done before the other cores wake up.
+pub(super) fn activate_in_place(gate: &mut [f32], up: &[f32], rows: usize, lim: f32) {
     use rayon::prelude::*;
     let row = |(g, u): (&mut [f32], &[f32])| for (g, u) in g.iter_mut().zip(u) { *g = act(*g, *u, lim); };
-    if gate.len() < 1 << 14 { row((&mut gate, up)); } else { gate.par_chunks_mut(rows).zip(up.par_chunks(rows)).for_each(row); }
+    if gate.len() < 1 << 14 { row((gate, up)); } else { gate.par_chunks_mut(rows).zip(up.par_chunks(rows)).for_each(row); }
+}
+
+pub(super) fn activate(mut gate: Vec<f32>, up: &[f32], rows: usize, lim: f32) -> Vec<f32> {
+    activate_in_place(&mut gate, up, rows, lim);
     gate
 }
 
@@ -1390,9 +1422,10 @@ fn prof(i: usize, t: std::time::Instant) { PROF[i].fetch_add(t.elapsed().as_micr
 /// STRATA_DS_PROF timers (us): route, experts, attention, VRAM hits x1000, shared expert, hyper-connections, Engram, head.
 static PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
-/// Whether a multi-token chunk's attention reuses pinned host buffers (`host_prefill`), by `STRATA_DS_PREFILL_HOST`. Unset it goes
-/// with the prefill chain for chunks of up to 512 tokens (`short`): the chain takes full ones only, and a prompt's last tokens and
-/// the short turns of a chat would otherwise take the slowest path. Larger chunks would pin much more memory.
+/// Whether a multi-token chunk reuses pinned host buffers (`host_prefill`), by `STRATA_DS_PREFILL_HOST`: `1` does, any other value
+/// does not. Unset (`short`) the shared expert does, and the attention goes with the prefill chain for chunks of up to 512 tokens:
+/// the chain takes full ones only, and a prompt's last tokens and the short turns of a chat would otherwise take the slowest path.
+/// Larger chunks would pin much more memory.
 fn reuse_buffers(set: Option<&str>, short: bool) -> bool { set.map_or(short, |v| v == "1") }
 
 #[test]
@@ -1691,6 +1724,101 @@ mod caller_failure_tests {
     }
 
     #[test]
+    fn shared_expert_caller_forbids_fallback_after_failed_dma_fence() {
+        let w = build_tiny_weights();
+        // 9 tokens => head has 8 (> 4) rows in one prefill chunk, last has 1 decode token.
+        let prompt = [1u32, 3, 5, 7, 9, 11, 13, 2, 4];
+
+        // 1. Healthy baseline through DsModel::prefill_images -> ffn_batch -> host.swiglu_add_on.
+        let pins = Arc::new(AtomicUsize::new(0));
+        let (mut baseline, _dev, st_base) = build_tiny_model(&w, true, false, pins.clone());
+        let ref_logits = baseline.prefill_images(&prompt, &[]).expect("healthy prefill");
+        assert_eq!(st_base.lock().unwrap().ops.len(), 14, "2 layers x 7 workspace ops");
+        assert_eq!(pins.load(SeqCst), 0, "finish() must release pins after healthy prefill");
+
+        // 2. Ordinary refusal (failed GPU op whose sync_freed() SUCCEEDS): caller must fall back
+        //    to swiglu_rows_on on GPU and produce bit-identical logits.
+        for step in 1..=7 {
+            let pins = Arc::new(AtomicUsize::new(0));
+            let (mut m, dev, st) = build_tiny_model(&w, true, false, pins.clone());
+            st.lock().unwrap().fail_at = Some(step);
+            let got = m.prefill_images(&prompt, &[]).expect("drained refusal must fall back cleanly");
+            // The refused matrix went row by row, which rounds differently (bits against main: `card_tests`).
+            assert!(got.iter().zip(&ref_logits).all(|(a, b)| (a - b).abs() < 1e-4), "step {step}");
+            let ops = st.lock().unwrap().ops.clone();
+            let sync_pos = ops.iter().position(|op| *op == Op::SyncFreed).expect("drain expected");
+            assert!(ops.len() > sync_pos + 1, "step {step}: confirmed drain must run fallback and layer 1");
+            assert!(!dev.lock().unwrap().is_poisoned(0));
+            assert_eq!(pins.load(SeqCst), 0);
+        }
+
+        // 3. Unrecoverable failed DMA fence (fail_at + fail_sync_freed = true), both pinned and
+        //    ordinary memory across all 7 GPU operations: caller must NOT fall back to swiglu_rows,
+        //    must submit ZERO further GPU work, must reset KV/toks, quarantine slabs & backend,
+        //    and fail closed on any subsequent request or step.
+        for pinned in [true, false] {
+            for step in 1..=7 {
+                let pins = Arc::new(AtomicUsize::new(0));
+                let (mut m, dev, st) = build_tiny_model(&w, pinned, false, pins.clone());
+                {
+                    let mut s = st.lock().unwrap();
+                    s.fail_at = Some(step);
+                    s.fail_sync_freed = true;
+                }
+                let err = m.prefill_images(&prompt, &[]).expect_err("failed fence must fail request");
+                assert!(err.to_string().contains("quarantined"), "unexpected error: {err:#}");
+
+                let ops_after_fail = st.lock().unwrap().ops.clone();
+                assert_eq!(
+                    ops_after_fail.last(),
+                    Some(&Op::SyncFreed),
+                    "pinned={pinned} step={step}: ZERO GPU submissions may follow a failed DMA fence"
+                );
+                assert_eq!(
+                    ops_after_fail.iter().filter(|op| **op == Op::SyncFreed).count(),
+                    1,
+                    "exactly one failed drain"
+                );
+                assert_eq!(
+                    ops_after_fail.len(),
+                    step + 1,
+                    "pinned={pinned} step={step}: only ops 1..={step} plus SyncFreed may execute"
+                );
+                assert!(m.toks.is_empty() && m.kv_empty(), "sequence and KV state must be cleared");
+                assert!(dev.lock().unwrap().is_poisoned(0), "device part must be quarantined");
+                let want_pins = if pinned { 2 } else { 0 };
+                assert_eq!(pins.load(SeqCst), want_pins, "slabs must remain quarantined");
+
+                // Clear injected faults to verify fail-closed enforcement does not depend on backend errors.
+                {
+                    let mut s = st.lock().unwrap();
+                    s.fail_at = None;
+                    s.fail_sync_freed = false;
+                }
+                // Direct backend reuse through Dev::rows must refuse with ZERO GPU ops.
+                let row = vec![0.1f32; 32];
+                let xs = vec![row.as_slice(); 8];
+                assert!(dev.lock().unwrap().rows(&m.layers[0].gsh, &xs).is_none());
+                // Subsequent prefill_images and try_step on the model must fail closed with ZERO GPU ops.
+                assert!(m.prefill_images(&prompt, &[]).is_err());
+                assert!(m.try_step(1).is_err());
+                // A second DsModel sharing the same quarantined Dev must also fail closed with ZERO GPU ops.
+                let (mut m2, _, _) = build_tiny_model(&w, pinned, false, Arc::new(AtomicUsize::new(0)));
+                m2.dev_slot = Some(dev.clone());
+                assert!(m2.prefill_images(&prompt, &[]).is_err());
+                assert!(m2.try_step(1).is_err());
+                assert_eq!(
+                    st.lock().unwrap().ops.len(),
+                    ops_after_fail.len(),
+                    "pinned={pinned} step={step}: zero GPU ops allowed after failed fence"
+                );
+                drop(m);
+                assert_eq!(pins.load(SeqCst), want_pins, "dropping model must not free quarantined slabs");
+            }
+        }
+    }
+
+    #[test]
     fn attention_host_caller_forbids_fallback_after_failed_dma_fence() {
         let w = build_tiny_weights();
         let prompt = [1u32, 3, 5, 7, 9, 11, 13, 2, 4];
@@ -1732,13 +1860,19 @@ mod caller_failure_tests {
     /// 2. Subsequent `sync_freed()` sees all three stream synchronizations SUCCEED (`fail_sync_freed = false`),
     ///    yet `RingState::check_sync` propagates permanent ring poisoning as `Err`.
     /// 3. `host_prefill` quarantines the device and slabs; `DsModel` aborts without fallback and stays fail-closed.
+    /// 4. Contrast case: when `record_event` fails but `sync_stream` succeeds, the ring stays unpoisoned,
+    ///    `sync_freed()` succeeds, and the caller goes on without quarantine.
     #[test]
     fn upload_ring_poisoning_propagates_through_sync_freed_into_device_quarantine() {
         let w = build_tiny_weights();
         let prompt = [1u32, 3, 5, 7, 9, 11, 13, 2, 4];
 
-        // Permanent ring poisoning on the attention's host upload (op 1), with stream synchronizations succeeding in sync_freed().
-        for &(attach_attn, ring_op) in &[(true, 1usize)] {
+        let (mut baseline, _, _) = build_tiny_model(&w, false, false, Arc::new(AtomicUsize::new(0)));
+        let ref_logits = baseline.prefill_images(&prompt, &[]).expect("healthy baseline");
+
+        // Case A: Permanent ring poisoning on both shared-expert uploads (op 1: gate/up htod, op 5: down htod)
+        // and attention host upload (op 1), with stream synchronizations succeeding in sync_freed().
+        for &(attach_attn, ring_op) in &[(false, 1usize), (false, 5usize), (true, 1usize)] {
             for pinned in [true, false] {
                 let pins = Arc::new(AtomicUsize::new(0));
                 let (mut m, dev, st) = build_tiny_model(&w, pinned, attach_attn, pins.clone());
@@ -1768,6 +1902,25 @@ mod caller_failure_tests {
                 drop(m);
                 assert_eq!(pins.load(SeqCst), want_pins);
             }
+        }
+
+        // Case B: Transient record_event failure where sync_stream SUCCEEDS leaves the ring healthy;
+        // sync_freed() succeeds and the prompt ends with zero quarantine.
+        for ring_op in [1usize, 5usize] {
+            let pins = Arc::new(AtomicUsize::new(0));
+            let (mut m, dev, st) = build_tiny_model(&w, true, false, pins.clone());
+            {
+                let mut s = st.lock().unwrap();
+                s.ring_fail_record_at = Some(ring_op);
+                s.ring_fail_sync_stream = false;
+                s.fail_sync_freed = false;
+            }
+            let got = m.prefill_images(&prompt, &[]).expect("recovered ring must allow clean fallback");
+            // The refused matrix went row by row, which rounds differently (bits against main: `card_tests`).
+            assert!(got.iter().zip(&ref_logits).all(|(a, b)| (a - b).abs() < 1e-4), "op {ring_op}");
+            assert!(!st.lock().unwrap().ring.is_poisoned());
+            assert!(!dev.lock().unwrap().is_poisoned(0));
+            assert_eq!(pins.load(SeqCst), 0);
         }
     }
 }
