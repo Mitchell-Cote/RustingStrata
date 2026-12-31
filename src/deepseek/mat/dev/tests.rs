@@ -214,7 +214,7 @@ fn heap_upload_keeps_host_bytes_when_the_model_exceeds_ram() {
     let mut d = Dev::default();
     d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
     let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
     crate::weights::NO_FIT.set(true);
     let src = [0u8; 64];
@@ -230,7 +230,7 @@ fn a_second_model_of_the_file_shares_the_copy_of_a_repacked_matrix() {
     let mut d = Dev::default();
     d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+        scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
     let (tensor, other) = ([0u8; 64], [0u8; 64]);
     let first: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
     let id = d.upload_heap(&tensor, &first, GgmlType::F32, 1024, 1024, 1.0);
@@ -266,7 +266,7 @@ pub(in crate::deepseek) fn stub_gpus(gpus: usize, scratch: usize, free: usize, r
         gpu.asked.lock().unwrap().clear();
         (gpu.left.store(free, SeqCst), gpu.least.store(free, SeqCst));
         d.parts.push(Part { index, be, ts: vec![], x, y, stage, bytes: 0, budget: 0, room: 0, device: index, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
         seen.push(gpu);
     }
     let ids = resident.iter().map(|(g, m)| {
@@ -305,7 +305,7 @@ fn placed_lru_matches_scan() {
         }
         d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 1024,
             budget: 1024, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-            free_ts: Default::default(), arena: vec![], dense: None });
+            free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
     }
     let shape = |card| (card, GgmlType::F32 as u32, 1, 1);
     let mut rng = 9u32;
@@ -376,7 +376,7 @@ fn split_replay_restores_payloads_and_decode_uploads() {
             }
             let empty = || Buf::new(0, 0, ());
             d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+                device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
         }
         (d, mem, fail)
     };
@@ -507,7 +507,7 @@ fn grouped_gpu_cases_evict_and_need_the_visit_record() {
             let empty = || Buf::new(0, 0, ());
             d.parts.push(Part { index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(), stage: empty(),
                 bytes: 0, budget: EX * slots, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                free_ts: Default::default(), arena: vec![], dense: None });
+                free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
         }
         for (il, l) in layers.iter().enumerate() { d.aff.insert(l[0].data.as_ptr() as usize, il); }
         for il in 0..2 { visit(&mut d, il, &ids(PRIME[il])); }
@@ -664,7 +664,7 @@ fn live_vram_skips_a_busy_or_closed_device() {
         let mut d = dev.lock().unwrap();
         d.parts.push(Part { index: 0, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
             bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-            free_ts: Default::default(), arena: vec![], dense: None });
+            free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
         assert_eq!(sample_vram(&dev), None);
     }
     assert_eq!(sample_vram(&dev), Some((1 << 30, 2 << 30)));
@@ -678,7 +678,7 @@ fn snapshot_matches_hip_arena_capacity() {
         for device in 0..2 {
             d.parts.push(Part { index: device, be: HipStub::new(), ts: vec![], x: empty(), y: empty(), stage: empty(),
                 bytes: 0, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                free_ts: Default::default(), arena: vec![], dense: None });
+                free_ts: Default::default(), arena: vec![], dense: None, poisoned: false });
         }
         assert!(d.arena_on_part(0));
         assert!(d.parts[0].be.host_mailbox(1).is_err());
@@ -820,7 +820,7 @@ fn hip_arena_grouped_replay_restores_routed_payloads() {
                     index: device, be, ts: vec![], x: empty(), y: empty(), stage: empty(),
                     bytes: 0, budget: 5 * MIB, room: 0, device, hits: 0, fills: 0,
                     scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-                    free_ts: Default::default(), arena: vec![], dense: None,
+                    free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
                 });
             }
             // Populate the pool through real routed lookups, checking mid-fill (false-full guard) and post-fill
@@ -976,7 +976,7 @@ fn snapshot_reclaims_freed_bytes_and_checks_all_gates() {
     let part = |device: usize, bytes: usize, budget: usize| Part {
         index: device, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
         stage: empty(), bytes, budget, room: 0, device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
-        free_ts: Default::default(), arena: vec![], dense: None,
+        free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
     };
     // Single GPU always returns SingleCard (groups without split replay), even with free capacity.
     let mut one = Dev::default();
@@ -1126,7 +1126,7 @@ fn portions_dev(portion: usize, spare: usize, data: &[Vec<u8>]) -> (Dev, CardMem
 fn test_part(be: Box<dyn Backend>, budget: usize) -> Part {
     let empty = || Buf::new(0, 0, ());
     Part { index: 0, be, ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget, room: 0,
-        device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None }
+        device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false }
 }
 /// The expert matrices of `data` that are resident, by index, each checked: its slot lies in the arena, apart
 /// from every other and from `rows`, and holds the matrix's bytes.

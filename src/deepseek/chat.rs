@@ -45,6 +45,8 @@ fn prompt(m: &DsModel, tok: &Tokenizer, text: &str, images: &[&str], path: Optio
 {
     use crate::vision;
     use anyhow::{Context, ensure};
+    // Before anything is encoded on a GPU or sent to the client.
+    if let Some(why) = m.poisoned_error() { anyhow::bail!("{why}"); }
     if images.is_empty() { return Ok((tok.encode(text)?, vec![])); }
     ensure!(m.supports_images(), "DeepSeek image input needs the 1214 text weights with vision routing bias");
     let mark = crate::chat::IMAGE_MARK;
@@ -96,7 +98,7 @@ pub fn generate_images(g: &Gguf, text: &str, n: usize, images: &[String], mmproj
             std::io::stdout().flush()?;
             shown = s.len();
         }
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n { logits = m.try_step(next)?; }
     }
     println!();
     Ok(())
@@ -146,7 +148,7 @@ pub fn chat_images(g: &Gguf, system: Option<String>, n: usize, think: bool, imag
                 std::io::stdout().flush()?;
                 shown = s.len();
             }
-            if i + 1 < n { logits = m.step(next); }
+            if i + 1 < n { logits = m.try_step(next)?; }
         }
         println!();
     }
@@ -179,7 +181,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
     use serde_json::json;
     ds_defaults();
     let mut m = DsModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
+    crate::serve::try_warm_up(tok, |ids| { m.prefill_images(ids, &[])?; m.reset(); Ok(()) })?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
@@ -217,7 +219,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
                 if q.stream && !(if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) { break; }
                 if hold.stopped { break; }
             }
-            if i + 1 < n { logits = m.step(next); }
+            if i + 1 < n { logits = m.try_step(next)?; }
         }
         let s = tok.decode(&out).unwrap_or_default();
         if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }

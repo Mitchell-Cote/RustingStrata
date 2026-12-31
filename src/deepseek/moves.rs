@@ -94,6 +94,10 @@ pub(super) fn run(d: &mut Dev, held: &Held) -> (usize, usize, Option<String>) {
     let (mut count, mut bytes) = (0usize, 0usize);
     let mut sync_err: Option<String> = None;
     for (g, into) in by_gpu {
+        if d.parts[g].poisoned {
+            sync_err.get_or_insert_with(|| format!("GPU {g} poisoned before expert slot copy"));
+            continue;
+        }
         let largest = into.keys().map(|&to| d.tensor(to).bytes()).max().unwrap_or(0);
         let be = &d.parts[g].be;
         let (mut done, mut parked, mut submitted) = (vec![], false, false);
@@ -488,7 +492,7 @@ mod tests {
             d.parts.push(Part {
                 index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: n * 16, budget: n * 16, room: 0, device: 0, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
             });
             (d, mem, ctl)
         };
@@ -571,7 +575,7 @@ mod tests {
             d.parts.push(Part {
                 index: g, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: 32, budget: 32, room: 0, device: g, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
             });
             ctls.push(ctl);
         }
@@ -592,6 +596,19 @@ mod tests {
         assert_eq!(before_pending - d.pending.len(), mc, "pending delta must match reported moved slots");
         assert!(d.pending.contains(&ids[2]) && d.pending.contains(&ids[3]));
         assert!(!d.pending.contains(&ids[0]) && !d.pending.contains(&ids[1]));
+
+        // 6. Poisoned GPU is skipped by moves::run without submitting any dtod or sync.
+        let (mut d, _, ctl) = make_one(4096, 2);
+        let held = Held::of(&d);
+        d.exs[0].1 = 0x8010;
+        d.exs[1].1 = 0x8000;
+        d.pending.extend([0u32, 1]);
+        d.poison_part(0, "ring poisoned".into());
+        let (mc, mb, err) = run(&mut d, &held);
+        assert_eq!((mc, mb), (0, 0));
+        assert!(err.is_some());
+        assert_eq!((ctl.allocs.load(SeqCst), ctl.syncs.load(SeqCst), ctl.sync_freeds.load(SeqCst)), (0, 0, 0));
+        assert_eq!(d.pending, [0u32, 1].into_iter().collect());
     }
 
     /// P1: A failed `refill()` during eviction (before write, after partial write, after full write,
@@ -629,7 +646,7 @@ mod tests {
             d.parts.push(Part {
                 index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
                 bytes: 2 * SLOT_BYTES, budget: 2 * SLOT_BYTES, room: 0, device: 0, hits: 0, fills: 0,
-                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
             });
 
             // Evict oldest slot (slot 0, holding matrix 0) with matrix 2, injecting failure under `mode`.
@@ -701,7 +718,7 @@ mod tests {
                 d.parts.push(Part {
                     index: device, be, ts, x: empty(), y: empty(), stage: empty(),
                     bytes: 96 * SLOT_BYTES, budget: 96 * SLOT_BYTES, room: 0, device, hits: 0, fills: 0,
-                    scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+                    scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
                 });
             }
             (d, mem, moved)
@@ -780,7 +797,7 @@ mod tests {
         d.parts.push(Part {
             index: 0, be, ts, x: empty(), y: empty(), stage: empty(),
             bytes: N * SLOT_BYTES, budget: N * SLOT_BYTES, room: 0, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
         });
 
         let held = Held::of(&d);

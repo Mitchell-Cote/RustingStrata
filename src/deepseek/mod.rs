@@ -7,6 +7,8 @@ pub mod host_pins;
 mod host_prefill;
 pub mod mat;
 pub mod ops;
+#[cfg(test)]
+mod card_tests;
 
 use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};

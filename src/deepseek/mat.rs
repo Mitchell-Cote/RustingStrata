@@ -126,6 +126,8 @@ pub(crate) mod dev {
         /// The chunk dense matrices (`upload_dense`) are carved from. Kept apart from `arena`: `release` frees whole
         /// `arena` chunks, and a dense matrix is never evicted.
         dense: Option<(Buf, usize)>,
+        /// Set when a failed GPU submission's DMA completion fence also fails: no further work may be submitted here.
+        pub(crate) poisoned: bool,
     }
     impl Part {
         fn resident_ptr(&self, id: u32) -> Option<u64> {
@@ -266,6 +268,8 @@ pub(crate) mod dev {
         cache_limit: usize,
         /// Host pages registered with the first GPU (`HostPins`).
         pub(in crate::deepseek) pins: crate::deepseek::host_pins::PinTable,
+        /// First unrecoverable DMA completion-fence error on any device part (latched fail-closed).
+        poisoned_err: Option<String>,
         #[cfg(test)]
         arena_override: Option<bool>,
     }
@@ -302,6 +306,7 @@ pub(crate) mod dev {
 
     fn sample_vram(dev: &Mutex<Dev>) -> Option<(u64, u64)> {
         let d = dev.try_lock().ok()?;
+        if d.poisoned_error().is_some() { return None; }
         let (free, total) = d.parts.first()?.be.mem_info().ok()?;
         Some((total.saturating_sub(free) as u64, total as u64))
     }
@@ -721,6 +726,13 @@ pub(crate) mod dev {
         room
     }
 
+    #[cfg(not(test))]
+    use crate::backend::open as open_card;
+    /// The executing test backend while a test of `card_tests` runs.
+    #[cfg(test)]
+    fn open_card(kind: Option<&str>, d: usize) -> anyhow::Result<Box<dyn Backend>> {
+        crate::deepseek::card_tests::card(d).map_or_else(|| crate::backend::open(kind, d), Ok)
+    }
     fn open(layer_bytes: Option<&[usize]>) -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
         if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
@@ -736,7 +748,7 @@ pub(crate) mod dev {
         let frac = |free: usize| gpu_fraction(&fracs, free);
         let mut bes = vec![];
         for &d in &ids {
-            match crate::backend::open(kind.as_deref(), d) {
+            match open_card(kind.as_deref(), d) {
                 Ok(be) => bes.push(be),
                 Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
             }
@@ -769,7 +781,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
+            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None, poisoned: false })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -926,6 +938,23 @@ pub(crate) mod dev {
     mod gdn;
     mod rows;
     #[cfg(test)]
+    pub(in crate::deepseek) fn test_dev_with_parts(parts: Vec<(Box<dyn Backend>, Buf, Buf, Vec<GpuTensor>)>) -> Dev {
+        let mut d = Dev::default();
+        for (index, (be, x, y, ts)) in parts.into_iter().enumerate() {
+            let empty = || Buf::new(0, 0, ());
+            d.parts.push(Part {
+                index, be, ts, x, y, stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30,
+                device: index, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()),
+                free_ts: Default::default(), arena: vec![], dense: None, poisoned: false,
+            });
+        }
+        d
+    }
+
+    #[cfg(test)]
+    pub(in crate::deepseek) fn test_mat_id(card: usize, idx: usize) -> u32 { ((card as u32) << SHIFT) | (idx as u32) }
+
+    #[cfg(test)]
     mod tests;
     #[cfg(test)]
     pub(in crate::deepseek) use tests::stub_gpus;
@@ -1024,6 +1053,7 @@ pub(crate) mod dev {
         fn upload_to(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             self.reclaim();
             let p = &mut self.parts[d];
+            if p.poisoned { return None; }
             let t = p.be.upload_with_use(&Tensor { ty, cols, rows, data, scale }, crate::backend::WeightUse::Matrix).ok()?;
             p.bytes += data.len();
             p.ts.push(t);
@@ -1048,6 +1078,7 @@ pub(crate) mod dev {
         /// `upload_on` for a cached expert: a slice of GPU `d`'s current arena chunk, after a new chunk when it is full.
         /// A type `Backend::upload` converts (F16) still gets its own allocation.
         fn upload_expert(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
+            if self.parts.get(d).is_none_or(|p| p.poisoned) { return None; }
             if d == 0 && tier().is_none() {
                 let unit = TIER_UNIT.load(std::sync::atomic::Ordering::Relaxed);
                 if unit != 0 { self.tier_open(unit); }
@@ -1132,6 +1163,7 @@ pub(crate) mod dev {
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
+            if self.poisoned_err.is_some() { return None; }
             let d = self.pick(data.len());
             let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
                 Some(id) => id,
@@ -1681,6 +1713,7 @@ pub(crate) mod dev {
             true
         }
         fn copy_slot(part: &mut Part, id: u32, data: &[u8], scale: f32) -> bool {
+            if part.poisoned { return false; }
             let t = &mut part.ts[(id & (1 << SHIFT) - 1) as usize];
             if part.be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0).is_err() { return false; }
             crate::weights::cold(data);
@@ -1948,6 +1981,7 @@ pub(crate) mod dev {
         }
         pub fn gemv(&self, i: u32, x: &[f32], y: &mut [f32], staged: Option<(&[u8], GgmlType, usize, usize, f32)>) {
             let p = &self.parts[if i == STAGED { 0 } else { gpu_of(i) }];
+            assert!(!p.poisoned, "GPU device {} poisoned after unconfirmed DMA completion", p.device);
             p.be.put(x, &p.x, 0).unwrap();
             if let Some((d, ty, rows, cols, scale)) = staged {
                 p.be.htod(d, &p.stage, 0).unwrap();
@@ -2175,6 +2209,7 @@ pub(crate) mod dev {
             Self::swiglu_experts_on(&self.parts[d], gs, us, downs, x, nt, lim)
         }
         pub(crate) fn swiglu_experts_on(p: &Part, gs: &[Mat], us: &[Mat], downs: &[Mat], x: &[f32], nt: usize, lim: f32) -> Option<Vec<f32>> {
+            if p.poisoned { return None; }
             let (ne, nf, nl) = (gs.len(), downs[0].cols, downs[0].rows);
             if x.len() > p.x.len() / 4 || ne * nt * (2 * nf + nl) > p.y.len() / 4 - IDS { return None; }
             p.be.put(x, &p.x, 0).ok()?;
@@ -2243,11 +2278,26 @@ pub(crate) mod dev {
             p.be.put(&ids, &p.y, at).ok()?;
             p.be.moe_gemv(w0.ty, w0.rows, w0.cols, base, g as usize, p.y.addr() + 4 * at as u64, ws.len(), x, xs, xg, y, None, 0).ok()
         }
+        /// Mark device part `d` poisoned after an unconfirmed DMA drain so no caller can submit further work to it.
+        pub(in crate::deepseek) fn poison_part(&mut self, d: usize, reason: String) {
+            if let Some(p) = self.parts.get_mut(d) { p.poisoned = true; }
+            if self.poisoned_err.is_none() { self.poisoned_err = Some(reason); }
+        }
+        pub(in crate::deepseek) fn is_poisoned(&self, d: usize) -> bool {
+            self.parts.get(d).is_some_and(|p| p.poisoned)
+        }
+        pub(in crate::deepseek) fn mat_poisoned(&self, m: &Mat) -> bool {
+            m.gpu.is_some_and(|i| self.is_poisoned(if i == STAGED { 0 } else { gpu_of(i) }))
+        }
+        pub(in crate::deepseek) fn poisoned_error(&self) -> Option<&str> {
+            self.poisoned_err.as_deref()
+        }
         /// Whether `m` lives in VRAM of the first GPU (a staged matrix is copied up to it per use).
         pub fn on_first(&self, m: &Mat) -> bool { self.part_of(m) == Some(0) }
         pub(crate) fn part_of(&self, m: &Mat) -> Option<usize> {
             let i = m.gpu?;
-            Some(if i == STAGED { 0 } else { gpu_of(i) })
+            let d = if i == STAGED { 0 } else { gpu_of(i) };
+            self.parts.get(d).filter(|p| !p.poisoned).map(|_| d)
         }
         /// W x[t] for every row of `xs` (one matrix, several activations). Uses the tensor-core GEMM when there are
         /// enough rows and the GEMV otherwise; staged weights are uploaded once for the whole batch.
@@ -2259,7 +2309,8 @@ pub(crate) mod dev {
             read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
             let i = m.gpu?;
             let d = if i == STAGED { 0 } else { gpu_of(i) };
-            let p = &self.parts[d];
+            let p = self.parts.get(d)?;
+            if p.poisoned { return None; }
             if xs.is_empty() { return None; }
             if xs.iter().any(|x| x.len() != m.cols) { return None; }
             let n = xs.len();
@@ -2294,7 +2345,11 @@ pub(crate) mod dev {
             Some(y)
         }
         /// Whether a chunk's experts, whose first gate is `m`, can be queued at all: only on a split whose GPUs can say what grows.
-        pub(in crate::deepseek) fn queues(&self, m: &Mat) -> bool { self.parts.len() > 1 && self.parts.iter().any(|p| p.be.rows_ready(m.ty, m.cols, 1)) }
+        pub(in crate::deepseek) fn queues(&self, m: &Mat) -> bool {
+            self.poisoned_err.is_none()
+                && self.parts.len() > 1
+                && self.parts.iter().any(|p| !p.poisoned && p.be.rows_ready(m.ty, m.cols, 1))
+        }
         /// How many experts from the first on, each with its input rows, can be queued before anything is waited for, so that nothing but the
         /// waiting changes: every matrix lies on a GPU, its rows fit the scratch, and no launch allocates. What is staged,
         /// too large, or needs a larger buffer ends the run: it allocates, and so has to come where it always came. So does an expert of
@@ -2303,7 +2358,7 @@ pub(crate) mod dev {
             let ready = |m: &Mat, n: usize| m.gpu.filter(|&i| i != STAGED).is_some_and(|i| {
                 let p = &self.parts[gpu_of(i)];
                 // Every input and output starts on 16 bytes.
-                (m.rows | m.cols) % 4 == 0 && n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 && p.be.rows_ready(m.ty, m.cols, n)
+                !p.poisoned && (m.rows | m.cols) % 4 == 0 && n * m.cols <= p.x.len() / 4 && n * m.rows <= p.y.len() / 4 && p.be.rows_ready(m.ty, m.cols, n)
             });
             experts.iter().take_while(|(m, xs)| {
                 let [g, u, d] = m;
@@ -2322,7 +2377,10 @@ pub(crate) mod dev {
         pub(in crate::deepseek) fn rows_queued(&self, sets: &[&[&[f32]]], jobs: &[(Mat, usize)]) -> Vec<Option<Vec<f32>>> {
             let mut out = vec![None; jobs.len()];
             let mut left = vec![vec![]; self.parts.len()];
-            for (i, (m, _)) in jobs.iter().enumerate() { left[gpu_of(m.gpu.unwrap())].push(i); }
+            for (i, (m, _)) in jobs.iter().enumerate() {
+                let d = gpu_of(m.gpu.unwrap());
+                if self.parts.get(d).is_some_and(|p| !p.poisoned) { left[d].push(i); }
+            }
             let mut left: Vec<&[usize]> = left.iter().map(|l| l.as_slice()).collect();
             while left.iter().any(|l| !l.is_empty()) {
                 // Every GPU's launches are queued before the first readback, so the GPUs compute at the same time.
@@ -2430,6 +2488,7 @@ pub(crate) mod dev {
             Self::swiglu_chunk_on(&self.parts[d], gates, ups, downs, pairs, x, k, lim)
         }
         pub(crate) fn swiglu_chunk_on(p: &Part, gates: &[Mat], ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            if p.poisoned { return None; }
             use crate::backend::GEMM_BM;
             let (nf, nl) = (downs[0].cols, downs[0].rows);
             let (nt, np) = (x.len() / gates[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
@@ -3807,7 +3866,13 @@ pub fn nemo_gdp_floats(h: usize, dk: usize, dv: usize, r: usize) -> usize { nemo
 pub fn dev_full_margin() -> usize { dev::get().map_or(0, |d| { let d = d.lock().unwrap(); let all = d.room_left() + d.room_kept(); d.parts[0].be.free_now().map_or(all, |f| all.min(f)) }) }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.
 pub fn dev_stats() -> Option<(&'static str, String, Option<(u64, u64)>)> {
-    dev::get().map(|d| { let b = &d.lock().unwrap().parts[0].be; (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64))) })
+    dev::get().map(|d| {
+        let d = d.lock().unwrap();
+        let b = &d.parts[0].be;
+        // A GPU that may still copy is not asked for anything.
+        if d.poisoned_error().is_some() { return (b.name(), String::new(), None); }
+        (b.name(), b.device(), b.mem_info().ok().map(|(f, t)| ((t - f) as u64, t as u64)))
+    })
 }
 
 /// Row-major weight: `rows` rows of `cols` elements (ggml dims[0] = cols, dims[1] = rows).

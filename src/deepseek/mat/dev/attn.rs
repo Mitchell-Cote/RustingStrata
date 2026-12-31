@@ -50,6 +50,7 @@ impl Dev {
     pub(in crate::deepseek) fn mla_with<R>(&mut self, d: usize, key: usize, new: usize, q: &[f32],
         kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize,
         read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
+        if self.parts.get(d).is_none_or(|p| p.poisoned) { return None; }
         let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
         let be = &self.parts[d].be;
         let (nt, idx) = (cnt.len(), sel.map_or(&[][..], |s| s.0));

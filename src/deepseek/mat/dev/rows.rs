@@ -11,6 +11,7 @@ impl Dev {
     }
     /// `rows_on_card` on GPU `d` (a `key` stays on one GPU).
     pub(super) fn rows_on(&mut self, d: usize, key: usize, new: usize, data: &[u8], rb: usize) -> Option<u64> {
+        if self.parts.get(d).is_none_or(|p| p.poisoned) { return None; }
         let n = data.len() / rb;
         let from = self.rows_room(d, key, new, n, rb)?;
         let be = &self.parts[d].be;
@@ -24,6 +25,7 @@ impl Dev {
     /// there on count as stale until the caller's copy is through. None too for rows in an address range that lacks
     /// the memory: `rows_ensure` binds it.
     pub(super) fn rows_room(&mut self, d: usize, key: usize, new: usize, n: usize, per: usize) -> Option<usize> {
+        if self.parts.get(d).is_none_or(|p| p.poisoned) { return None; }
         let from = match self.kv.get(&key) {
             Some((b, f)) if b.len() >= n * per => (*f).min(new),
             _ if self.ranges.contains_key(&key) => return None,

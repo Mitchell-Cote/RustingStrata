@@ -90,6 +90,27 @@ impl Gkv {
 /// Image marker for prefill_images. Outside the vocabulary so an image also breaks the next text n-gram.
 pub const IMAGE: u32 = u32::MAX;
 
+#[cfg(test)]
+type DevSlot = Option<std::sync::Arc<std::sync::Mutex<super::mat::dev::Dev>>>;
+#[cfg(not(test))]
+type DevSlot = ();
+
+fn resolve_dev(slot: &DevSlot) -> Option<&std::sync::Mutex<super::mat::dev::Dev>> {
+    #[cfg(test)]
+    if let Some(d) = slot { return Some(&**d); }
+    #[cfg(not(test))]
+    let _ = slot;
+    super::mat::dev::get()
+}
+
+fn resolve_opened(slot: &DevSlot) -> Option<&std::sync::Mutex<super::mat::dev::Dev>> {
+    #[cfg(test)]
+    if let Some(d) = slot { return Some(&**d); }
+    #[cfg(not(test))]
+    let _ = slot;
+    super::mat::dev::opened()
+}
+
 pub struct DsModel<'a> {
     pub cfg: DsConfig,
     tok_embd: Mat<'a>,
@@ -108,6 +129,9 @@ pub struct DsModel<'a> {
     /// The share of the VRAM-cache misses the CPU computes (`share`), tuned each layer by `balance`.
     cpu_share: std::cell::Cell<f32>,
     host: host::Workspace,
+    /// Latched unrecoverable DMA completion-fence error: forbids GPU fallback and fails closed until unload.
+    dma_error: Option<String>,
+    dev_slot: DevSlot,
     prefill_chain_enabled: bool,
     #[cfg(feature = "cvec")]
     cvec: Option<crate::cvec::CvecHost>,
@@ -135,7 +159,8 @@ impl<'a> DsModel<'a> {
                 if let Some(size) = sizes.get_mut(il) { *size += g.bytes(tensor).len(); }
             }
         }
-        super::mat::dev::init(Some(&sizes));
+        // GPUs that are open already may have been given up on: then nothing is uploaded to them.
+        if let Some(d) = super::mat::dev::init(Some(&sizes)) && let Some(why) = d.lock().unwrap().poisoned_error() { anyhow::bail!("{why}"); }
         let mut layers = vec![];
         for (il, size) in sizes.into_iter().enumerate() {
             super::mat::dev_pick(size);
@@ -175,6 +200,8 @@ impl<'a> DsModel<'a> {
             tok_embd: Mat::load_host(g, "token_embd.weight")?, out_norm: vec_f32(g, "output_norm.weight")?, out_w: Mat::load(g, "output.weight")?,
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
+            dma_error: None,
+            dev_slot: Default::default(),
             prefill_chain_enabled: on && host::enabled("STRATA_DS_PREFILL_CHAIN")
                 && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
             #[cfg(feature = "cvec")]
@@ -261,6 +288,16 @@ impl<'a> DsModel<'a> {
         self.cache.iter_mut().for_each(|c| *c = Cache::default());
         self.gkv_build();
         self.toks.clear();
+    }
+
+    #[cfg(test)]
+    fn kv_empty(&self) -> bool {
+        self.cache.iter().all(|c| c.raw.is_empty() && c.comp.is_empty() && c.pend_v.is_empty() && c.pend_s.is_empty())
+    }
+
+    pub(super) fn poisoned_error(&self) -> Option<String> {
+        if let Some(err) = &self.dma_error { return Some(err.clone()); }
+        resolve_opened(&self.dev_slot).and_then(|d| d.lock().unwrap().poisoned_error().map(str::to_owned))
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
@@ -454,8 +491,18 @@ impl<'a> DsModel<'a> {
             let groups: Vec<_> = (0..cfg.o_groups).map(|g| l.wo_a.group(g, cfg.o_groups)).collect();
             if let Some((idx, ns, cnt)) = self.key_lists(il, p0, nt) {
                 let g = &mut self.gkv[d];
-                let result = self.host.project(d, &**g as *const Gkv as usize, g.sent, &g.rows,
-                    &idx, ns, &cnt, &qr, l.wq_b, &groups, nh, hd, g.w, g.vd, nr, &cs);
+                let res = match resolve_dev(&self.dev_slot) {
+                    Some(gpu) => self.host.project_on(gpu, d, &**g as *const Gkv as usize, g.sent, &g.rows,
+                        &idx, ns, &cnt, &qr, l.wq_b, &groups, nh, hd, g.w, g.vd, nr, &cs),
+                    None => Ok(None),
+                };
+                let result = match res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.dma_error = Some(format!("{err:#}"));
+                        return vec![];
+                    }
+                };
                 if host::enabled("STRATA_DS_PROF") {
                     eprintln!("DS_HOST_PREFILL {p0} {il} {nt} {}", result.is_some() as u8);
                 }
@@ -809,11 +856,29 @@ impl<'a> DsModel<'a> {
     }
 
     /// Feed one token at the next position; returns logits.
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> {
+        self.try_step(tok).unwrap_or_else(|e| panic!("{e:#}"))
+    }
 
-    /// `logits`, unless an unresolved device error invalidated this prompt or step.
-    /// Clears sequence state when invalid so no partial KV cache survives.
+    /// `step`, returning an error and clearing sequence state if an unresolved device or DMA error invalidated the model.
+    pub fn try_step(&mut self, tok: u32) -> Result<Vec<f32>> {
+        if let Some(why) = self.poisoned_error() {
+            if self.dma_error.is_none() { self.dma_error = Some(why.clone()); }
+            self.reset();
+            anyhow::bail!("{why}");
+        }
+        let logits = self.forward(&[tok], 1, true, &mut std::iter::empty(), &mut []);
+        self.usable(logits)
+    }
+
+    /// `logits`, unless an unresolved device or DMA error invalidated this prompt or step.
+    /// Clears sequence state when invalid so no partial KV cache survives; keeps DMA quarantine latched.
     fn usable(&mut self, logits: Vec<f32>) -> Result<Vec<f32>> {
+        if let Some(why) = self.poisoned_error() {
+            if self.dma_error.is_none() { self.dma_error = Some(why.clone()); }
+            self.reset();
+            anyhow::bail!("{why}");
+        }
         let Some(why) = super::mat::dev::take_lost() else { return Ok(logits) };
         self.reset();
         anyhow::bail!("{why}")
@@ -829,6 +894,11 @@ impl<'a> DsModel<'a> {
 
     /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
     pub fn prefill_images(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
+        if let Some(why) = self.poisoned_error() {
+            if self.dma_error.is_none() { self.dma_error = Some(why.clone()); }
+            self.reset();
+            anyhow::bail!("{why}");
+        }
         anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
         anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
         anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
@@ -837,6 +907,10 @@ impl<'a> DsModel<'a> {
     }
 
     fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+        if let Some(why) = self.poisoned_error() {
+            if self.dma_error.is_none() { self.dma_error = Some(why); }
+            return vec![];
+        }
         let mut features = images.iter().map(Vec::as_slice);
         let Some((&last, head)) = toks.split_last() else { return vec![] };
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").or_else(|| std::env::var_os("STRATA_DUMP")).is_some();
@@ -887,6 +961,10 @@ impl<'a> DsModel<'a> {
             let chunks = batch.len().div_ceil(chunk);
             if chunks > 1 { groups_formed += 1; grouped_chunks += chunks; } else { single_chunks += 1; }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
+            if self.dma_error.is_some() {
+                self.host.finish();
+                return vec![];
+            }
             if snapshot.is_some() { offset += chunks * self.cfg.n_layer; }
             crate::term::prefilled(batch.len());
         }
@@ -973,6 +1051,8 @@ impl<'a> DsModel<'a> {
         let ta = std::time::Instant::now();
         let att = self.attention(il, p0, toks.len(), ys, Some(&out));
         prof(2, ta);
+        // An empty answer means that the chain ran, but also that a transfer never ended: then nothing more goes to a GPU.
+        if self.dma_error.is_some() { return Ok(false); }
         debug_assert_eq!(self.gkv[d].rows.len() / self.gkv[d].w, rows);
         let th = std::time::Instant::now();
         body.post(&a, (!att.is_empty()).then_some(&att)).expect(FAULT);
@@ -1030,6 +1110,7 @@ impl<'a> DsModel<'a> {
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.
     fn forward<'b>(&mut self, toks: &[u32], chunk: usize, want: bool, features: &mut dyn Iterator<Item = &'b [f32]>, order: &mut [Vec<usize>]) -> Vec<f32> {
+        if self.dma_error.is_some() { return vec![]; }
         let t_all = std::time::Instant::now();
         let (n, nt, p0) = (self.cfg.n_embd, toks.len(), self.toks.len());
         debug_assert!(nt != 1 || self.host.is_empty());
@@ -1104,6 +1185,7 @@ impl<'a> DsModel<'a> {
             if held_chunk && let Some(body) = &mut resident {
                 match self.resident_layer(body, il, p0, toks, xs, pre, order.get_mut(k * self.cfg.n_layer + il)) {
                     Ok(host_attention) => {
+                        if self.dma_error.is_some() { break; }
                         if host_attention && !warned.0 {
                             crate::say!("warning: DeepSeek prefill at {p0}: a layer's attention ran on the host (the GPU chain was refused); its rounding may differ from the chain's");
                             warned.0 = true;
@@ -1145,6 +1227,7 @@ impl<'a> DsModel<'a> {
             prof(5, th);
             let ta = std::time::Instant::now();
             let att = self.attention(il, p0, nt, ys, None);
+            if self.dma_error.is_some() { break; }
             PROF[2].fetch_add(ta.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             if nt == 1 { self.tr("attn_out", il as i32, &att); }
             let th = std::time::Instant::now();
@@ -1164,7 +1247,7 @@ impl<'a> DsModel<'a> {
             // The buffers and the pinned slab go back before the caller replays the expert order or decodes.
             body.finish();
             prof(5, th);
-            if let Some(before) = &held {
+            if let Some(before) = &held && self.dma_error.is_none() {
                 for (d, (a, b)) in before.iter().zip(super::mat::dev::resident::held()).enumerate() {
                     eprintln!("DS_PREFILL_RESIDENT {p0} layers {} chunks {chunks} card {d}: slots {} {} scratch {} {} free {}",
                         self.cfg.n_layer, a.0, b.0, a.1, b.1, a.2);
@@ -1175,6 +1258,7 @@ impl<'a> DsModel<'a> {
             let [made, copied, waited, settled, grown] = super::mat::dev::resident::MOVED.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
             eprintln!("DS_PREFILL_MOVED {p0} settled {settled} us made {made} copied {copied} waited {waited} key rows grown {grown}");
         }
+        if self.dma_error.is_some() { return vec![]; }
         let th = std::time::Instant::now();
         let logits = if want {
             let cur = collapse(&xs[nt - 1], &pre[nt - 1]);
@@ -1427,5 +1511,263 @@ mod tests {
         assert_eq!([g(512, 512, false, true), g(4096, 512, false, true), g(1024, 512, false, true), g(1025 - 1, 512, false, true)], [1, 8, 2, 2]);
         assert_eq!([g(4096 + 300, 512, false, true), g(511, 512, false, true), g(1, 512, false, true)], [8, 0, 0]);
         assert_eq!([g(512, 256, false, true), g(512, 512, true, true), g(512, 512, false, false)], [0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod caller_failure_tests {
+    use super::*;
+    use super::host::tests::{Op, SwigluStub, SwigluStubState};
+    use crate::backend::{Buf, GpuTensor};
+    use crate::quant::GgmlType;
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+    struct TinyWeights {
+        tok_embd: Vec<u8>,
+        out_w: Vec<u8>,
+        layers: Vec<TinyLayerWeights>,
+    }
+
+    struct TinyLayerWeights {
+        wq_a: Vec<u8>,
+        wq_b: Vec<u8>,
+        wkv: Vec<u8>,
+        wo_a: Vec<u8>,
+        wo_b: Vec<u8>,
+        hc_attn_f: Vec<u8>,
+        hc_ffn_f: Vec<u8>,
+        gate_inp: Vec<u8>,
+        gexps: Vec<u8>,
+        uexps: Vec<u8>,
+        dexps: Vec<u8>,
+        gsh: Vec<u8>,
+        ush: Vec<u8>,
+        dsh: Vec<u8>,
+        gsh_f32: Vec<f32>,
+        ush_f32: Vec<f32>,
+        dsh_f32: Vec<f32>,
+        wq_b_f32: Vec<f32>,
+    }
+
+    fn make_f32(seed: &mut u32, len: usize, scale: f32) -> (Vec<f32>, Vec<u8>) {
+        let vals: Vec<f32> = (0..len).map(|_| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale
+        }).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (vals, bytes)
+    }
+
+    fn build_tiny_weights() -> TinyWeights {
+        let (n, nh, hd, ql, og, ol, nv, ne, nf) = (32, 4, 16, 16, 2, 16, 16, 4, 24);
+        let mut seed = 17u32;
+        let tok_embd = make_f32(&mut seed, nv * n, 0.2).1;
+        let out_w = make_f32(&mut seed, nv * n, 0.2).1;
+        let layers = (0..2).map(|_| {
+            let wq_a = make_f32(&mut seed, ql * n, 0.15).1;
+            let (wq_b_f32, wq_b) = make_f32(&mut seed, (nh * hd) * ql, 0.15);
+            let wkv = make_f32(&mut seed, hd * n, 0.15).1;
+            let wo_a = make_f32(&mut seed, og * ol * (nh * hd / og), 0.15).1;
+            let wo_b = make_f32(&mut seed, n * (og * ol), 0.15).1;
+            let hc_attn_f = make_f32(&mut seed, 24 * (4 * n), 0.1).1;
+            let hc_ffn_f = make_f32(&mut seed, 24 * (4 * n), 0.1).1;
+            let gate_inp = make_f32(&mut seed, ne * n, 0.2).1;
+            let gexps = make_f32(&mut seed, ne * nf * n, 0.15).1;
+            let uexps = make_f32(&mut seed, ne * nf * n, 0.15).1;
+            let dexps = make_f32(&mut seed, ne * n * nf, 0.15).1;
+            let (gsh_f32, gsh) = make_f32(&mut seed, nf * n, 0.2);
+            let (ush_f32, ush) = make_f32(&mut seed, nf * n, 0.2);
+            let (dsh_f32, dsh) = make_f32(&mut seed, n * nf, 0.2);
+            TinyLayerWeights {
+                wq_a, wq_b, wkv, wo_a, wo_b, hc_attn_f, hc_ffn_f, gate_inp,
+                gexps, uexps, dexps, gsh, ush, dsh, gsh_f32, ush_f32, dsh_f32, wq_b_f32,
+            }
+        }).collect();
+        TinyWeights { tok_embd, out_w, layers }
+    }
+
+    fn host_mat<'a>(data: &'a [u8], rows: usize, cols: usize, cpu: bool, gpu: Option<u32>) -> Mat<'a> {
+        Mat { data, ty: GgmlType::F32, rows, cols, cpu, gpu, scale: 1.0 }
+    }
+
+    fn build_tiny_model<'a>(
+        w: &'a TinyWeights,
+        pinned: bool,
+        attach_attn: bool,
+        live_pins: Arc<AtomicUsize>,
+    ) -> (DsModel<'a>, Arc<Mutex<super::super::mat::dev::Dev>>, Arc<Mutex<SwigluStubState>>) {
+        let (n, nh, hd, ql, og, ol, nv, ne, nf) = (32, 4, 16, 16, 2, 16, 16, 4, 24);
+        let cfg = DsConfig {
+            n_layer: 2, n_embd: n, n_head: nh, head_dim: hd, n_rot: 8,
+            q_lora: ql, o_groups: og, o_lora: ol, n_vocab: nv, eps: 1e-6, window: 8,
+            hc_n: 4, hc_eps: 1e-6, hc_iters: 4, n_expert: ne, n_used: 2, n_ff_exp: nf,
+            n_shared: 1, gating_func: 3, weights_norm: true, weights_scale: 1.5,
+            clamp_exp: vec![10.0, 0.0], clamp_shexp: vec![10.0, 0.0],
+            rope_base: 10000.0, compress_rope_base: 160000.0, yarn_factor: 1.0,
+            yarn_orig_ctx: 64, yarn_beta_fast: 32.0, yarn_beta_slow: 1.0,
+            attn: vec![AttnKind::Window, AttnKind::Window], kv_src: vec![-1, -1],
+            topk_src: vec![-1, -1], idx_n_head: 0, idx_head_dim: 0, idx_top_k: 0,
+            cand_src: -1, cand_block: 0, cand_top_blocks: 0, engram: None,
+        };
+        let (be, st) = SwigluStub::new(1024, 2048, pinned, live_pins);
+        let mut ts = Vec::new();
+        let mut add_gpu = |ptr: u64, rows: usize, cols: usize, vals: &[f32]| -> u32 {
+            let idx = ts.len();
+            st.lock().unwrap().weights.insert(ptr, (rows, cols, vals.to_vec()));
+            ts.push(GpuTensor::new(GgmlType::F32, rows, cols, Buf::new(ptr, 4 * rows * cols, ())));
+            super::super::mat::dev::test_mat_id(0, idx)
+        };
+        let layers: Vec<Layer<'a>> = w.layers.iter().enumerate().map(|(il, lw)| {
+            let base = 0x5000_0000u64 + (il as u64) * 0x100;
+            let gsh_id = add_gpu(base + 1, nf, n, &lw.gsh_f32);
+            let ush_id = add_gpu(base + 2, nf, n, &lw.ush_f32);
+            let dsh_id = add_gpu(base + 3, n, nf, &lw.dsh_f32);
+            let (wqb_gpu, woa_gpu) = if attach_attn {
+                let qb = add_gpu(base + 4, nh * hd, ql, &lw.wq_b_f32);
+                let oa0 = add_gpu(base + 5, ol, nh * hd / og, &vec![0.0; ol * (nh * hd / og)]);
+                let _oa1 = add_gpu(base + 6, ol, nh * hd / og, &vec![0.0; ol * (nh * hd / og)]);
+                (Some(qb), Some(oa0))
+            } else { (None, None) };
+            let hc = |f_data: &'a [u8]| Hcw {
+                f: host_mat(f_data, 24, 4 * n, false, None),
+                base: vec![0.0; 24],
+                scale: vec![0.1; 3],
+            };
+            Layer {
+                attn_norm: vec![1.0; n], sinks: vec![0.0; nh], q_a_norm: vec![1.0; ql], kv_a_norm: vec![1.0; hd],
+                wq_a: host_mat(&lw.wq_a, ql, n, false, None),
+                wq_b: host_mat(&lw.wq_b, nh * hd, ql, false, wqb_gpu),
+                wkv: host_mat(&lw.wkv, hd, n, false, None),
+                wo_a: host_mat(&lw.wo_a, og * ol, nh * hd / og, false, woa_gpu),
+                wo_b: host_mat(&lw.wo_b, n, og * ol, false, None),
+                hc_attn: hc(&lw.hc_attn_f), hc_ffn: hc(&lw.hc_ffn_f),
+                ffn_norm: vec![1.0; n], gate_inp: host_mat(&lw.gate_inp, ne, n, false, None),
+                bias: vec![0.0; ne], vision_bias: None,
+                gexps: host_mat(&lw.gexps, ne * nf, n, true, None),
+                uexps: host_mat(&lw.uexps, ne * nf, n, true, None),
+                dexps: host_mat(&lw.dexps, ne * n, nf, true, None),
+                gsh: host_mat(&lw.gsh, nf, n, false, Some(gsh_id)),
+                ush: host_mat(&lw.ush, nf, n, false, Some(ush_id)),
+                dsh: host_mat(&lw.dsh, n, nf, false, Some(dsh_id)),
+                comp: None, engram: None,
+                rope: Rope::new(10000.0, 1.0, 0.0, 8, 0, 32.0, 1.0),
+            }
+        }).collect();
+        let dev = Arc::new(Mutex::new(super::super::mat::dev::test_dev_with_parts(vec![(
+            Box::new(be), Buf::new(0x1000_0000, 4 * 1024, ()), Buf::new(0x2000_0000, 4 * 2048, ()), ts,
+        )])));
+        let gkv = if attach_attn {
+            vec![Box::new(Gkv {
+                rows: vec![], w: hd + nh, vd: hd, sent: 0,
+                sink: vec![], raw: vec![vec![]; 2], comp: vec![vec![]; 2],
+            })]
+        } else { vec![] };
+        let mut model = DsModel {
+            cfg,
+            tok_embd: host_mat(&w.tok_embd, nv, n, false, None),
+            out_norm: vec![1.0; n],
+            out_w: host_mat(&w.out_w, nv, n, false, None),
+            engram_tab: None,
+            layers,
+            cache: vec![Cache::default(), Cache::default()],
+            gkv,
+            card: vec![0, 0],
+            toks: vec![],
+            trace: false,
+            cpu_share: std::cell::Cell::new(0.5),
+            host: Default::default(),
+            dma_error: None,
+            dev_slot: Some(dev.clone()),
+            prefill_chain_enabled: attach_attn,
+            #[cfg(feature = "cvec")]
+            cvec: None,
+            #[cfg(feature = "cvec")]
+            cvec_on: false,
+            #[cfg(feature = "cvec")]
+            cvec_kv_on: false,
+        };
+        if attach_attn { model.gkv_build(); }
+        (model, dev, st)
+    }
+
+    #[test]
+    fn attention_host_caller_forbids_fallback_after_failed_dma_fence() {
+        let w = build_tiny_weights();
+        let prompt = [1u32, 3, 5, 7, 9, 11, 13, 2, 4];
+
+        for pinned in [true, false] {
+            for step in 1..=3 {
+                let pins = Arc::new(AtomicUsize::new(0));
+                let (mut m, dev, st) = build_tiny_model(&w, pinned, true, pins.clone());
+                {
+                    let mut s = st.lock().unwrap();
+                    s.fail_at = Some(step);
+                    s.fail_sync_freed = true;
+                }
+                assert!(m.prefill_images(&prompt, &[]).is_err(), "pinned={pinned} step={step}");
+                let ops = st.lock().unwrap().ops.clone();
+                assert_eq!(ops.last(), Some(&Op::SyncFreed), "no fallback GPU work after failed attention fence");
+                assert_eq!(ops.len(), step + 1, "only ops 1..={step} plus SyncFreed may execute");
+                assert!(m.toks.is_empty() && m.kv_empty());
+                assert!(dev.lock().unwrap().is_poisoned(0));
+                let want_pins = if pinned { 2 } else { 0 };
+                assert_eq!(pins.load(SeqCst), want_pins);
+
+                {
+                    let mut s = st.lock().unwrap();
+                    s.fail_at = None;
+                    s.fail_sync_freed = false;
+                }
+                assert!(m.prefill_images(&prompt, &[]).is_err());
+                assert!(m.try_step(1).is_err());
+                assert_eq!(st.lock().unwrap().ops.len(), ops.len());
+                drop(m);
+                assert_eq!(pins.load(SeqCst), want_pins);
+            }
+        }
+    }
+
+    /// Integrated upload-ring poisoning sequence:
+    /// 1. `RingState::step` fails `record_event` AND `sync_stream` -> ring is permanently poisoned.
+    /// 2. Subsequent `sync_freed()` sees all three stream synchronizations SUCCEED (`fail_sync_freed = false`),
+    ///    yet `RingState::check_sync` propagates permanent ring poisoning as `Err`.
+    /// 3. `host_prefill` quarantines the device and slabs; `DsModel` aborts without fallback and stays fail-closed.
+    #[test]
+    fn upload_ring_poisoning_propagates_through_sync_freed_into_device_quarantine() {
+        let w = build_tiny_weights();
+        let prompt = [1u32, 3, 5, 7, 9, 11, 13, 2, 4];
+
+        // Permanent ring poisoning on the attention's host upload (op 1), with stream synchronizations succeeding in sync_freed().
+        for &(attach_attn, ring_op) in &[(true, 1usize)] {
+            for pinned in [true, false] {
+                let pins = Arc::new(AtomicUsize::new(0));
+                let (mut m, dev, st) = build_tiny_model(&w, pinned, attach_attn, pins.clone());
+                {
+                    let mut s = st.lock().unwrap();
+                    s.ring_fail_record_at = Some(ring_op);
+                    s.ring_fail_sync_stream = true;
+                    s.fail_sync_freed = false; // all three stream syncs succeed!
+                }
+                let err = m.prefill_images(&prompt, &[]).expect_err("ring poisoning must quarantine device");
+                assert!(err.to_string().contains("upload ring poisoned"), "unexpected error: {err:#}");
+
+                let ops_after = st.lock().unwrap().ops.clone();
+                assert!(st.lock().unwrap().ring.is_poisoned(), "ring must be poisoned");
+                assert_eq!(ops_after.last(), Some(&Op::SyncFreed), "zero GPU ops may follow poisoned sync_freed");
+                assert_eq!(ops_after.len(), ring_op + 1);
+                assert!(dev.lock().unwrap().is_poisoned(0), "device must be quarantined when ring is poisoned");
+                assert!(m.toks.is_empty() && m.kv_empty(), "sequence and KV must be reset");
+                let want_pins = if pinned { 2 } else { 0 };
+                assert_eq!(pins.load(SeqCst), want_pins, "slabs must remain quarantined");
+
+                // Even with stream syncs succeeding and ring_fail_record_at cleared, model stays fail-closed.
+                st.lock().unwrap().ring_fail_record_at = None;
+                assert!(m.prefill_images(&prompt, &[]).is_err());
+                assert!(m.try_step(1).is_err());
+                assert_eq!(st.lock().unwrap().ops.len(), ops_after.len(), "no GPU fallback after ring quarantine");
+                drop(m);
+                assert_eq!(pins.load(SeqCst), want_pins);
+            }
+        }
     }
 }
